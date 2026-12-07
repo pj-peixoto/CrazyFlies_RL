@@ -1,93 +1,147 @@
-import sys, os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
+import glob
+import os
 import numpy as np
 import matplotlib.pyplot as plt
+import matlab.engine
 from stable_baselines3 import PPO
-from crazyflie_env import CrazyflieOrbitEnv
+from crazyflie_env import CrazyflieEpicicloEnv
 
-# 1. Carregar ambiente e modelo treinado
-env = CrazyflieOrbitEnv(R_des=1.0, H_des=1.0, v_des=0.5, max_steps=400)
-model = PPO.load("ppo_crazyflies_loiter")
 
-obs, _ = env.reset()
-historico_estados = []
+def wrap_to_pi(angle):
+    return (angle + np.pi) % (2 * np.pi) - np.pi
 
-# 2. Correr 1 episódio de teste (sem ações aleatórias)
-for _ in range(400):
-    action, _ = model.predict(obs, deterministic=True)
-    obs, reward, done, truncated, _ = env.step(action)
-    historico_estados.append(env.state)
-    if done or truncated:
-        break
 
-env.close()
-estados = np.array(historico_estados)
-tempo = np.arange(len(estados)) * 0.05  # Cada passo = 0.05s (20 Hz)
+def main():
+    lista_modelos = glob.glob("models/*.zip")
+    if not lista_modelos:
+        raise FileNotFoundError("Nenhum modelo .zip encontrado na pasta 'models/'.")
 
-# Extrair posições e ângulos
-x1, y1, z1, psi1 = estados[:, 0], estados[:, 1], estados[:, 2], estados[:, 6]
-x2, y2, z2, psi2 = estados[:, 7], estados[:, 8], estados[:, 9], estados[:, 13]
+    ultimo_modelo = max(lista_modelos, key=os.path.getctime)
+    print(f"A carregar modelo: {ultimo_modelo}")
 
-# Calcular métricas de controlo
-r1 = np.hypot(x1, y1)
-r2 = np.hypot(x2, y2)
+    eng = matlab.engine.start_matlab()
+    eng.addpath(os.path.abspath("."), nargout=0)
 
-theta1 = np.arctan2(y1, x1)
-theta2 = np.arctan2(y2, x2)
-desfasamento_deg = np.abs(np.rad2deg(np.arctan2(np.sin(theta1 - theta2), np.cos(theta1 - theta2))))
+    env = CrazyflieEpicicloEnv(eng)
+    model = PPO.load(ultimo_modelo, env=env)
 
-erro_cam1 = np.rad2deg(np.arctan2(np.sin(np.arctan2(-y1, -x1) - psi1), np.cos(np.arctan2(-y1, -x1) - psi1)))
-erro_cam2 = np.rad2deg(np.arctan2(np.sin(np.arctan2(-y2, -x2) - psi2), np.cos(np.arctan2(-y2, -x2) - psi2)))
+    obs, _ = env.reset(seed=42)
+    traj_p1, traj_p2 = [], []
+    psi1_hist, psi2_hist = [], []
+    r1_hist, r2_hist = [], []
+    z1_hist, z2_hist = [], []
+    err_cam1_hist, err_cam2_hist = [], []
 
-# 3. Gerar os 4 Plots de Análise
-fig = plt.figure(figsize=(14, 10))
+    for _ in range(env.max_steps):
+        action, _ = model.predict(obs, deterministic=True)
+        obs, _, terminated, truncated, _ = env.step(action)
 
-# Plot 1: Trajetória 3D + Direção das Câmaras
-ax1 = fig.add_subplot(2, 2, 1, projection='3d')
-ax1.plot(x1, y1, z1, label='Drone 1', color='tab:blue', linewidth=2)
-ax1.plot(x2, y2, z2, label='Drone 2', color='tab:orange', linewidth=2)
-ax1.scatter([0], [0], [0], color='red', s=80, label='Alvo Central')
+        s = env.state
+        p1, psi1 = s[0:3], s[6]
+        p2, psi2 = s[7:10], s[13]
+        dp = p2 - p1
 
-# Desenhar setas das câmaras a cada 25 passos
-idx = np.arange(0, len(estados), 25)
-ax1.quiver(x1[idx], y1[idx], z1[idx], np.cos(psi1[idx]), np.sin(psi1[idx]), np.zeros_like(idx),
-           length=0.35, color='blue', alpha=0.6)
-ax1.quiver(x2[idx], y2[idx], z2[idx], np.cos(psi2[idx]), np.sin(psi2[idx]), np.zeros_like(idx),
-           length=0.35, color='orange', alpha=0.6)
-ax1.set_title("Trajetória 3D e Orientação das Câmaras")
-ax1.set_xlabel("X (m)"); ax1.set_ylabel("Y (m)"); ax1.set_zlabel("Z (m)")
-ax1.legend()
+        r1 = np.hypot(p1[0], p1[1])
+        r2 = np.hypot(dp[0], dp[1])
 
-# Plot 2: Desfasamento Angular entre os 2 Drones (Alvo: 180º)
-ax2 = fig.add_subplot(2, 2, 2)
-ax2.plot(tempo, desfasamento_deg, color='purple', linewidth=2, label='Desfasamento Real')
-ax2.axhline(180, color='black', linestyle='--', label='Objetivo (180°)')
-ax2.set_title("Desfasamento Angular entre Drones")
-ax2.set_xlabel("Tempo (s)"); ax2.set_ylabel("Ângulo (graus)")
-ax2.set_ylim([0, 200])
-ax2.grid(True); ax2.legend()
+        psi1_des = np.arctan2(-p1[1], -p1[0])
+        psi2_des = np.arctan2(-dp[1], -dp[0])
 
-# Plot 3: Erro de Apontamento da Câmara ao Centro (Alvo: 0º)
-ax3 = fig.add_subplot(2, 2, 3)
-ax3.plot(tempo, erro_cam1, label='Erro Câmara Drone 1', color='tab:blue')
-ax3.plot(tempo, erro_cam2, label='Erro Câmara Drone 2', color='tab:orange')
-ax3.axhline(0, color='black', linestyle='--')
-ax3.set_title("Erro de Apontamento da Câmara ao Centro")
-ax3.set_xlabel("Tempo (s)"); ax3.set_ylabel("Erro Yaw (graus)")
-ax3.grid(True); ax3.legend()
+        err_cam1 = np.degrees(wrap_to_pi(psi1_des - psi1))
+        err_cam2 = np.degrees(wrap_to_pi(psi2_des - psi2))
 
-# Plot 4: Estabilidade do Raio e Altitude (Alvo: 1.0m)
-ax4 = fig.add_subplot(2, 2, 4)
-ax4.plot(tempo, r1, label='Raio Drone 1', color='tab:blue')
-ax4.plot(tempo, r2, label='Raio Drone 2', color='tab:orange')
-ax4.plot(tempo, z1, '--', label='Altitude Drone 1', color='tab:cyan')
-ax4.plot(tempo, z2, '--', label='Altitude Drone 2', color='tab:red')
-ax4.axhline(1.0, color='black', linestyle=':', label='Referência (1.0 m)')
-ax4.set_title("Raio da Órbita e Altitude")
-ax4.set_xlabel("Tempo (s)"); ax4.set_ylabel("Metros (m)")
-ax4.grid(True); ax4.legend()
+        traj_p1.append(p1.copy())
+        traj_p2.append(p2.copy())
+        psi1_hist.append(psi1)
+        psi2_hist.append(psi2)
+        r1_hist.append(r1)
+        r2_hist.append(r2)
+        z1_hist.append(p1[2])
+        z2_hist.append(p2[2])
+        err_cam1_hist.append(err_cam1)
+        err_cam2_hist.append(err_cam2)
 
-plt.tight_layout()
-plt.savefig("resultados_loiter.png", dpi=300)
-plt.show()
+        if terminated or truncated:
+            break
+
+    eng.quit()
+
+    traj_p1 = np.array(traj_p1)
+    traj_p2 = np.array(traj_p2)
+    tempo = np.arange(len(r1_hist)) * 0.05
+
+    fig = plt.figure(figsize=(14, 9))
+
+    # 1. Trajetória 3D e Orientação das Câmaras
+    ax1 = fig.add_subplot(2, 2, 1, projection="3d")
+    ax1.plot(traj_p1[:, 0], traj_p1[:, 1], traj_p1[:, 2], "k-", lw=2, label="Drone 1 (Leader)")
+    ax1.plot(traj_p2[:, 0], traj_p2[:, 1], traj_p2[:, 2], color="tab:blue", lw=1.5, label="Drone 2 (Follower)")
+    ax1.scatter([0], [0], [1.0], color="red", s=70, label="Central Point")
+    ax1.scatter(traj_p1[0, 0], traj_p1[0, 1], traj_p1[0, 2], color="black", marker="o", s=35)
+    ax1.scatter(traj_p2[0, 0], traj_p2[0, 1], traj_p2[0, 2], color="tab:blue", marker="o", s=35)
+
+    step_q = max(1, len(traj_p1) // 15)
+    ax1.quiver(
+        traj_p1[::step_q, 0], traj_p1[::step_q, 1], traj_p1[::step_q, 2],
+        np.cos(psi1_hist[::step_q]), np.sin(psi1_hist[::step_q]), np.zeros_like(psi1_hist[::step_q]),
+        color="red", length=0.3, normalize=True
+    )
+    ax1.quiver(
+        traj_p2[::step_q, 0], traj_p2[::step_q, 1], traj_p2[::step_q, 2],
+        np.cos(psi2_hist[::step_q]), np.sin(psi2_hist[::step_q]), np.zeros_like(psi2_hist[::step_q]),
+        color="darkorange", length=0.25, normalize=True
+    )
+
+    ax1.set_xlim([-2.2, 2.2])
+    ax1.set_ylim([-2.2, 2.2])
+    ax1.set_zlim([0.0, 2.0])
+    ax1.set_box_aspect([1, 1, 0.5])
+    ax1.set_title("Trajetória 3D (Epiciclo) e Câmaras")
+    ax1.set_xlabel("X (m)")
+    ax1.set_ylabel("Y (m)")
+    ax1.set_zlabel("Z (m)")
+    ax1.legend()
+
+    # 2. Raios das Órbitas R1 e R2
+    ax2 = fig.add_subplot(2, 2, 2)
+    ax2.plot(tempo, r1_hist, "k-", label="Raio R1 (Drone 1 -> Centro)")
+    ax2.axhline(1.20, color="k", linestyle="--", alpha=0.6, label="Ref R1 (1.20 m)")
+    ax2.plot(tempo, r2_hist, color="tab:blue", label="Raio R2 (Drone 2 -> Drone 1)")
+    ax2.axhline(0.65, color="tab:blue", linestyle="--", alpha=0.6, label="Ref R2 (0.65 m)")
+    ax2.set_title("Estabilidade dos Raios Orbitais (R1 e R2)")
+    ax2.set_xlabel("Tempo (s)")
+    ax2.set_ylabel("Raio (m)")
+    ax2.grid(True)
+    ax2.legend()
+
+    # 3. Erro de Apontamento das Câmaras
+    ax3 = fig.add_subplot(2, 2, 3)
+    ax3.plot(tempo, err_cam1_hist, "k-", label="Erro Câmara Drone 1 -> Centro")
+    ax3.plot(tempo, err_cam2_hist, color="tab:blue", label="Erro Câmara Drone 2 -> Drone 1")
+    ax3.axhline(0.0, color="red", linestyle="--")
+    ax3.set_title("Erro de Apontamento das Câmaras (Yaw)")
+    ax3.set_xlabel("Tempo (s)")
+    ax3.set_ylabel("Erro Yaw (graus)")
+    ax3.grid(True)
+    ax3.legend()
+
+    # 4. Altitude e Distância de Segurança
+    ax4 = fig.add_subplot(2, 2, 4)
+    dist_3d = np.linalg.norm(traj_p2 - traj_p1, axis=1)
+    ax4.plot(tempo, z1_hist, "k--", label="Altitude Drone 1")
+    ax4.plot(tempo, z2_hist, color="tab:blue", linestyle="--", label="Altitude Drone 2")
+    ax4.plot(tempo, dist_3d, color="tab:green", lw=2, label="Distância 3D entre Drones")
+    ax4.axhline(0.25, color="red", linestyle=":", label="Limite Colisão (0.25 m)")
+    ax4.set_title("Altitude e Separação de Segurança")
+    ax4.set_xlabel("Tempo (s)")
+    ax4.set_ylabel("Metros (m)")
+    ax4.grid(True)
+    ax4.legend()
+
+    plt.tight_layout()
+    plt.savefig("resultado_ppo_epiciclo.png", dpi=200)
+    plt.show()
+
+
+if __name__ == "__main__":
+    main()
